@@ -1,0 +1,638 @@
+############################################################
+# MEISSTA E9.5 spatial clusters, immune signatures and CRAWDAD
+#
+# Summary
+# This script produces the analysis used for the E9.5 MEISSTA panels:
+# 1) Load the ICR and CBA-DBA E9.5 spatial Seurat objects.
+# 2) Display the pre-existing spatial clusters with harmonized geometry
+#    and a manual color scheme. Hub names are NOT assigned in R; they
+#    were added manually after comparison with Yang et al.
+# 3) Identify NK-, Treg-, cDC1- and cDC2-enriched spatial bins using
+#    global gene-wise Z-scores across the three sections, minimum-gene
+#    detection rules and a stromal/iDSC exclusion mask.
+# 4) Plot the four immune populations across the three E9.5 sections.
+# 5) Run CRAWDAD pairwise colocalization at spatial scale 50 and display
+#    the five comparisons used in the heatmap.
+#
+# Important
+# - The clustering itself must already be stored in the Seurat objects.
+# - The cluster colors are only visual aids for manual anatomical/hub
+#   annotation; no automatic hub assignment is performed here.
+# - CRAWDAD settings are preserved from the original analysis: scale 50,
+#   neighborhood distance 50, 3 permutations, seed 1.
+############################################################
+
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(dplyr)
+  library(tidyr)
+  library(tibble)
+  library(ggplot2)
+  library(scales)
+  library(crawdad)
+  library(grid)
+})
+
+# ------------------------------------------------------------
+# 1. Global settings
+# ------------------------------------------------------------
+
+sample_names <- c("ICR_E9.5_rep1", "CBA-DBA_E9.5_rep1", "CBA-DBA_E9.5_rep2")
+
+sample_labels <- c(
+  "ICR_E9.5_rep1" = "ICR E9.5",
+  "CBA-DBA_E9.5_rep1" = "CBA-DBA E9.5 r1",
+  "CBA-DBA_E9.5_rep2" = "CBA-DBA E9.5 r2"
+)
+
+output_dir <- "MEISSTA_E9.5_figure_outputs"
+if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+
+# ------------------------------------------------------------
+# 2. Load the three spatial Seurat objects
+# ------------------------------------------------------------
+
+make_obj_name_from_file <- function(f) {
+  b <- basename(f)
+  condition <- if (grepl("CBA", b, ignore.case = TRUE)) "CBA-DBA" else "ICR"
+  day <- regmatches(b, regexpr("E[0-9]+\\.[0-9]+", b))
+  if (length(day) == 0 || is.na(day) || day == "") day <- "UnknownDay"
+  rep <- "rep1"
+  if (grepl("_b", b, ignore.case = TRUE) || grepl("E[0-9]+\\.[0-9]+[._]2", b)) rep <- "rep2"
+  paste(condition, day, rep, sep = "_")
+}
+
+load_one_spatial_object <- function(obj_name) {
+  if (exists(obj_name, envir = .GlobalEnv)) {
+    obj <- get(obj_name, envir = .GlobalEnv)
+    if (inherits(obj, "Seurat")) return(obj)
+  }
+
+  icr_files <- list.files(pattern = "\\.bin50\\.rds\\.gz$", full.names = TRUE)
+  for (f in icr_files) {
+    if (identical(make_obj_name_from_file(f), obj_name)) return(readRDS(gzfile(f, open = "rb")))
+  }
+
+  if (dir.exists("CBA_Seurat_objects")) {
+    cba_files <- list.files("CBA_Seurat_objects", pattern = "^CBA-DBA_.*\\.rds$", full.names = TRUE)
+    for (f in cba_files) {
+      nm <- sub("\\.rds$", "", basename(f))
+      if (identical(nm, obj_name)) return(readRDS(f))
+    }
+  }
+
+  stop("Could not find spatial object: ", obj_name)
+}
+
+loaded_objects <- setNames(lapply(sample_names, load_one_spatial_object), sample_names)
+
+# ------------------------------------------------------------
+# 3. Helpers for spatial coordinates and Seurat v5 expression
+# ------------------------------------------------------------
+
+extract_xy_df <- function(obj) {
+  img <- Images(obj)[1]
+  if (length(img) == 0 || is.na(img)) stop("No spatial image found in object.")
+
+  coords <- as.data.frame(GetTissueCoordinates(obj[[img]]))
+  coords$spot_id <- rownames(coords)
+
+  if (!"x" %in% colnames(coords)) {
+    if ("imagecol" %in% colnames(coords)) coords$x <- coords$imagecol
+    if ("col" %in% colnames(coords)) coords$x <- coords$col
+    if ("imagerow" %in% colnames(coords) && !"x" %in% colnames(coords)) coords$x <- coords$imagerow
+  }
+  if (!"y" %in% colnames(coords)) {
+    if ("imagerow" %in% colnames(coords)) coords$y <- coords$imagerow
+    if ("row" %in% colnames(coords)) coords$y <- coords$row
+    if ("imagecol" %in% colnames(coords) && !"y" %in% colnames(coords)) coords$y <- coords$imagecol
+  }
+
+  if (!all(c("x", "y") %in% colnames(coords))) stop("Could not identify x/y coordinates.")
+  coords[, c("spot_id", "x", "y")]
+}
+
+has_layer <- function(obj, assay = NULL, layer = "data") {
+  if (is.null(assay)) assay <- DefaultAssay(obj)
+  layer %in% tryCatch(Layers(obj[[assay]]), error = function(e) character(0))
+}
+
+get_layer_data_safe <- function(obj, assay = NULL, layer = "data") {
+  if (is.null(assay)) assay <- DefaultAssay(obj)
+  if (!has_layer(obj, assay, layer)) obj <- NormalizeData(obj, assay = assay, verbose = FALSE)
+  GetAssayData(obj, assay = assay, layer = layer)
+}
+
+rotate_xy <- function(df, angle_deg = 0) {
+  x <- df$x - mean(range(df$x, na.rm = TRUE))
+  y <- df$y - mean(range(df$y, na.rm = TRUE))
+  theta <- angle_deg * pi / 180
+  df$x_rot <- x * cos(theta) - y * sin(theta)
+  df$y_rot <- x * sin(theta) + y * cos(theta)
+  df
+}
+
+normalize_geometry <- function(df, x_col = "x_rot", y_col = "y_rot") {
+  xr <- range(df[[x_col]], na.rm = TRUE)
+  yr <- range(df[[y_col]], na.rm = TRUE)
+  scale_factor <- max(diff(xr), diff(yr), na.rm = TRUE)
+  if (!is.finite(scale_factor) || scale_factor == 0) scale_factor <- 1
+  df$x_plot <- (df[[x_col]] - mean(xr)) / scale_factor
+  df$y_plot <- (df[[y_col]] - mean(yr)) / scale_factor
+  df
+}
+
+# ============================================================
+# PART I. VISUALIZE PRE-EXISTING SPATIAL CLUSTERS
+# ============================================================
+
+# These cluster maps are used only to inspect spatial segmentation.
+# Hub identities are assigned manually later, outside R, by comparing
+# cluster position with the E9.5 anatomical/hub organization in Yang et al.
+
+cluster_rotation <- c(
+  "ICR_E9.5_rep1" = -90,
+  "CBA-DBA_E9.5_rep1" = 0,
+  "CBA-DBA_E9.5_rep2" = -90
+)
+
+paper_like_palette <- c(
+  "#4E79A7", "#E15759", "#76B7B2", "#59A14F", "#EDC948",
+  "#B07AA1", "lightcoral", "#9C755F", "#BAB0AC", "#86BCB6",
+  "#F28E2B", "#8CD17D", "#499894", "#D37295", "#A0CBE8",
+  "#FFBE7D", "#CFCFCF", "#79706E", "#D4A6C8", "#B6992D"
+)
+
+# Manual ICR colors chosen to make spatially corresponding regions easier
+# to compare visually with the CBA-DBA sections and Yang et al.
+icr_cluster_colors <- c(
+  "ICR_0" = "#E15759", "ICR_13" = "#4E79A7", "ICR_14" = "#4E79A7",
+  "ICR_9" = "#EDC948", "ICR_2" = "#B07AA1", "ICR_11" = "#9C755F",
+  "ICR_4" = "#8CD17D", "ICR_12" = "#8CD17D", "ICR_1" = "lightcoral",
+  "ICR_10" = "#B07AA1", "ICR_7" = "#4E79A7", "ICR_3" = "#4E79A7",
+  "ICR_6" = "#9C755F", "ICR_5" = "#F28E2B"
+)
+
+get_cluster_vector <- function(obj, sample_name) {
+  n_spots <- length(Cells(obj))
+
+  if (grepl("^CBA-DBA", sample_name)) {
+    if (!"common_cluster_cba" %in% colnames(obj@meta.data)) {
+      stop("common_cluster_cba is missing in ", sample_name)
+    }
+    x <- as.character(obj$common_cluster_cba)
+    if (length(x) != n_spots) stop("Cluster vector length mismatch in ", sample_name)
+    return(x)
+  }
+
+  if (sample_name == "ICR_E9.5_rep1") {
+    x <- NULL
+    if ("seurat_clusters" %in% colnames(obj@meta.data)) x <- as.character(obj$seurat_clusters)
+    if (is.null(x) || all(is.na(x))) {
+      res_cols <- grep("snn_res|res\\.", colnames(obj@meta.data), value = TRUE)
+      if (length(res_cols) > 0) x <- as.character(obj@meta.data[[res_cols[1]]])
+    }
+    if (is.null(x) || all(is.na(x))) x <- tryCatch(as.character(Idents(obj)), error = function(e) NULL)
+    if (is.null(x) || length(x) != n_spots) stop("No valid clustering found for ", sample_name)
+    return(paste0("ICR_", x))
+  }
+
+  stop("No cluster rule defined for ", sample_name)
+}
+
+cluster_df <- bind_rows(lapply(sample_names, function(nm) {
+  obj <- loaded_objects[[nm]]
+  coords <- extract_xy_df(obj)
+  clusters <- get_cluster_vector(obj, nm)
+  df <- left_join(coords, tibble(spot_id = Cells(obj), cluster = clusters), by = "spot_id")
+  df$sample <- nm
+  df <- rotate_xy(df, cluster_rotation[[nm]])
+  normalize_geometry(df)
+}))
+
+cluster_df$sample <- factor(cluster_df$sample, levels = sample_names)
+
+cba_levels <- sort(unique(cluster_df$cluster[grepl("^CBA-DBA", cluster_df$sample)]))
+icr_levels <- sort(unique(cluster_df$cluster[cluster_df$sample == "ICR_E9.5_rep1"]))
+cluster_levels <- c(cba_levels, icr_levels)
+cluster_df$cluster <- factor(cluster_df$cluster, levels = cluster_levels)
+
+cluster_palette <- rep(paper_like_palette, length.out = length(cluster_levels))
+names(cluster_palette) <- cluster_levels
+cluster_palette[names(icr_cluster_colors)] <- icr_cluster_colors[names(icr_cluster_colors)]
+
+cluster_df$panel_title <- factor(sample_labels[as.character(cluster_df$sample)], levels = sample_labels[sample_names])
+
+p_clusters <- ggplot(cluster_df, aes(x_plot, y_plot, color = cluster)) +
+  geom_point(size = 0.20) +
+  scale_color_manual(values = cluster_palette, na.value = "grey85") +
+  coord_equal() +
+  facet_wrap(~ panel_title, nrow = 1) +
+  theme_void(base_size = 11) +
+  theme(
+    strip.text = element_text(face = "plain", size = 11),
+    legend.position = "none",
+    panel.spacing = unit(0.8, "lines")
+  )
+
+print(p_clusters)
+
+ggsave(file.path(output_dir, "E9.5_spatial_clusters_for_manual_hub_annotation.pdf"), p_clusters, width = 8.0, height = 3.0)
+
+# ============================================================
+# PART II. IMMUNE SIGNATURES: NK, Treg, cDC1, cDC2
+# ============================================================
+
+signature_list <- list(
+  NK = list(
+    genes = c("Ncr1", "Gzma", "Gzmb", "Prf1", "Spp1", "Klrk1", "Klrb1c"),
+    quantile_keep = 0.50,
+    min_detected_genes = 3
+  ),
+  Treg = list(
+    genes = c("Foxp3", "Tnfrsf18", "Ctla4", "Il2ra"),
+    quantile_keep = 0.50,
+    min_detected_genes = 2
+  ),
+  cDC1 = list(
+    genes = c("Clec9a", "Xcr1", "Itgae", "Btla", "Flt3", "Wdfy4", "Tlr3", "Zbtb46", "Irf8", "Cadm1", "Batf3"),
+    quantile_keep = 0.50,
+    min_detected_genes = 2
+  ),
+  cDC2 = list(
+    genes = c("Cd209a", "Cd209d", "Clec10a", "Mgl2", "Zeb2", "Irf4", "Fcgr2b", "Zbtb46", "Flt3"),
+    quantile_keep = 0.50,
+    min_detected_genes = 2
+  )
+)
+
+stromal_exclusion_genes <- c("Hand2", "Des", "Wnt4", "Pgr", "Runx1", "S100a8", "Angpt2", "Jcad", "Smoc2")
+exclude_quantile_keep <- 0.001
+exclude_min_detected <- 1
+
+signature_rotation <- c(
+  "ICR_E9.5_rep1" = 90,
+  "CBA-DBA_E9.5_rep1" = 180,
+  "CBA-DBA_E9.5_rep2" = 90
+)
+
+population_colors <- c(
+  "background" = "grey88",
+  "NK" = "#D73027",
+  "Treg" = "steelblue",
+  "cDC1" = "forestgreen",
+  "cDC2" = "#7B3294"
+)
+
+compute_global_gene_stats <- function(object_list, genes) {
+  values <- list()
+  for (nm in names(object_list)) {
+    mat <- get_layer_data_safe(object_list[[nm]])
+    present <- intersect(genes, rownames(mat))
+    for (g in present) values[[g]] <- c(values[[g]], as.numeric(mat[g, ]))
+  }
+  tibble(
+    gene = names(values),
+    global_mean = vapply(values, mean, numeric(1), na.rm = TRUE),
+    global_sd = vapply(values, sd, numeric(1), na.rm = TRUE)
+  ) %>%
+    mutate(global_sd = ifelse(!is.finite(global_sd) | global_sd == 0, 1, global_sd))
+}
+
+extract_signature_global_z <- function(obj, genes, stats_df) {
+  mat <- get_layer_data_safe(obj)
+  present <- intersect(intersect(genes, rownames(mat)), stats_df$gene)
+  if (length(present) < 2) stop("Too few signature genes found: ", paste(present, collapse = ", "))
+
+  x <- as.matrix(mat[present, , drop = FALSE])
+  stats_sub <- stats_df %>% filter(gene %in% present) %>% arrange(match(gene, present))
+  z <- sweep(x, 1, stats_sub$global_mean, "-")
+  z <- sweep(z, 1, stats_sub$global_sd, "/")
+  z[is.na(z)] <- 0
+
+  tibble(
+    spot_id = colnames(mat),
+    score = colMeans(z),
+    n_detected = colSums(x > 0)
+  )
+}
+
+extract_signature_sample_z <- function(obj, genes) {
+  mat <- get_layer_data_safe(obj)
+  present <- intersect(genes, rownames(mat))
+  if (length(present) < 2) stop("Too few exclusion genes found: ", paste(present, collapse = ", "))
+
+  x <- as.matrix(mat[present, , drop = FALSE])
+  z <- t(scale(t(x)))
+  z[is.na(z)] <- 0
+
+  tibble(
+    spot_id = colnames(mat),
+    score = colMeans(z),
+    n_detected = colSums(x > 0)
+  )
+}
+
+# Global gene statistics are shared by the three sections for each immune signature.
+global_stats <- lapply(signature_list, function(s) compute_global_gene_stats(loaded_objects, s$genes))
+
+# Build one base table per sample, including the sample-specific stromal exclusion mask.
+base_tables <- lapply(sample_names, function(nm) {
+  obj <- loaded_objects[[nm]]
+  coords <- extract_xy_df(obj)
+
+  excl <- extract_signature_sample_z(obj, stromal_exclusion_genes) %>%
+    rename(exclude_score = score, exclude_detected = n_detected)
+
+  qualified <- excl$exclude_detected >= exclude_min_detected
+  positive_excl <- excl$exclude_score[is.finite(excl$exclude_score) & excl$exclude_score > 0 & qualified]
+  excl_thr <- if (length(positive_excl) >= 10) as.numeric(quantile(positive_excl, exclude_quantile_keep, na.rm = TRUE)) else 0
+
+  excl <- excl %>%
+    mutate(
+      exclude_threshold = excl_thr,
+      exclude_stromal = is.finite(exclude_score) & exclude_detected >= exclude_min_detected & exclude_score >= excl_thr & exclude_score > 0
+    )
+
+  left_join(coords, excl, by = "spot_id") %>% mutate(sample = nm)
+})
+names(base_tables) <- sample_names
+
+# Add each immune signature score to each sample table.
+for (nm in sample_names) {
+  obj <- loaded_objects[[nm]]
+  df <- base_tables[[nm]]
+
+  for (sig in names(signature_list)) {
+    tmp <- extract_signature_global_z(obj, signature_list[[sig]]$genes, global_stats[[sig]])
+    names(tmp)[names(tmp) == "score"] <- paste0(tolower(sig), "_score")
+    names(tmp)[names(tmp) == "n_detected"] <- paste0(tolower(sig), "_detected")
+    df <- left_join(df, tmp, by = "spot_id")
+  }
+
+  base_tables[[nm]] <- df
+}
+
+# One global positive-score threshold per signature across all three sections.
+global_thresholds <- sapply(names(signature_list), function(sig) {
+  score_col <- paste0(tolower(sig), "_score")
+  detected_col <- paste0(tolower(sig), "_detected")
+  min_detected <- signature_list[[sig]]$min_detected_genes
+  q <- signature_list[[sig]]$quantile_keep
+
+  x <- bind_rows(base_tables)
+  vals <- x[[score_col]][
+    is.finite(x[[score_col]]) & x[[score_col]] > 0 &
+      x[[detected_col]] >= min_detected & !x$exclude_stromal
+  ]
+
+  if (length(vals) >= 10) as.numeric(quantile(vals, q, na.rm = TRUE)) else 0
+})
+
+print(global_thresholds)
+write.csv(data.frame(signature = names(global_thresholds), threshold = as.numeric(global_thresholds)),
+          file.path(output_dir, "E9.5_global_signature_thresholds.csv"), row.names = FALSE)
+
+# Convert scores into final positive-bin calls.
+immune_tables <- lapply(sample_names, function(nm) {
+  df <- base_tables[[nm]]
+
+  for (sig in names(signature_list)) {
+    key <- tolower(sig)
+    score_col <- paste0(key, "_score")
+    detected_col <- paste0(key, "_detected")
+    pos_col <- paste0(key, "_pos")
+
+    df[[pos_col]] <- is.finite(df[[score_col]]) &
+      df[[detected_col]] >= signature_list[[sig]]$min_detected_genes &
+      df[[score_col]] >= global_thresholds[[sig]] &
+      df[[score_col]] > 0 &
+      !df$exclude_stromal
+  }
+
+  df
+})
+names(immune_tables) <- sample_names
+
+# Long table for the 4 x 3 spatial immune panel.
+immune_plot_df <- bind_rows(lapply(sample_names, function(nm) {
+  df <- immune_tables[[nm]]
+
+  bind_rows(lapply(names(signature_list), function(sig) {
+    key <- tolower(sig)
+    out <- df %>%
+      transmute(
+        spot_id, sample,
+        x, y,
+        signature = sig,
+        positive = .data[[paste0(key, "_pos")]]
+      )
+
+    out <- rotate_xy(out, signature_rotation[[nm]])
+    out <- normalize_geometry(out)
+    out
+  }))
+}))
+
+immune_plot_df$sample <- factor(immune_plot_df$sample, levels = sample_names)
+immune_plot_df$panel_title <- factor(sample_labels[as.character(immune_plot_df$sample)], levels = sample_labels[sample_names])
+immune_plot_df$signature <- factor(immune_plot_df$signature, levels = c("NK", "Treg", "cDC1", "cDC2"))
+immune_plot_df$plot_class <- ifelse(immune_plot_df$positive, as.character(immune_plot_df$signature), "background")
+immune_plot_df$plot_class <- factor(immune_plot_df$plot_class, levels = c("background", "NK", "Treg", "cDC1", "cDC2"))
+
+p_immune <- ggplot(immune_plot_df, aes(x_plot, y_plot)) +
+  geom_point(
+    data = immune_plot_df %>% filter(plot_class == "background"),
+    color = population_colors["background"], size = 0.04, alpha = 1
+  ) +
+  geom_point(
+    data = immune_plot_df %>% filter(plot_class != "background"),
+    aes(color = plot_class), size = 0.10, alpha = 0.30
+  ) +
+  facet_grid(signature ~ panel_title) +
+  scale_color_manual(values = population_colors, guide = "none") +
+  scale_y_reverse() +
+  coord_fixed() +
+  theme_void(base_size = 10) +
+  theme(
+    strip.text.x = element_text(face = "plain", size = 10),
+    strip.text.y = element_text(face = "bold", size = 11),
+    panel.spacing = unit(0.30, "lines")
+  )
+
+print(p_immune)
+
+ggsave(file.path(output_dir, "E9.5_NK_Treg_cDC1_cDC2_spatial_bins.pdf"), p_immune, width = 7.0, height = 7.0)
+
+# ============================================================
+# PART III. CRAWDAD COLOCALIZATION
+# ============================================================
+
+neigh_dist <- 50
+scales_use <- c(50)
+n_perms <- 3
+ncores_use <- 4
+seed_use <- 1
+
+pair_list <- list(
+  c("NK", "Treg"),
+  c("NK", "cDC1"),
+  c("NK", "cDC2"),
+  c("Treg", "cDC1"),
+  c("Treg", "cDC2")
+)
+
+prepare_pair_for_crawdad <- function(spot_df, pop_a, pop_b) {
+  col_a <- paste0(tolower(pop_a), "_pos")
+  col_b <- paste0(tolower(pop_b), "_pos")
+
+  df <- spot_df %>%
+    transmute(spot_id, x, y, A = .data[[col_a]], B = .data[[col_b]])
+
+  label_a <- paste0(pop_a, "_pos")
+  label_b <- paste0(pop_b, "_pos")
+
+  base <- df %>%
+    filter((A & !B) | (!A & B) | (!A & !B)) %>%
+    transmute(
+      spot_id, x, y,
+      label_crawdad = case_when(A & !B ~ label_a, !A & B ~ label_b, TRUE ~ "Other")
+    )
+
+  double_a <- df %>%
+    filter(A & B) %>%
+    transmute(spot_id = paste0(spot_id, "__double_as_", pop_a), x, y, label_crawdad = label_a)
+
+  double_b <- df %>%
+    filter(A & B) %>%
+    transmute(spot_id = paste0(spot_id, "__double_as_", pop_b), x, y, label_crawdad = label_b)
+
+  out <- bind_rows(base, double_a, double_b)
+  attr(out, "label_a") <- label_a
+  attr(out, "label_b") <- label_b
+  attr(out, "n_a") <- sum(out$label_crawdad == label_a)
+  attr(out, "n_b") <- sum(out$label_crawdad == label_b)
+  out
+}
+
+all_pair_results <- list()
+
+for (nm in sample_names) {
+  sample_results <- list()
+  spot_df <- immune_tables[[nm]]
+
+  for (pair in pair_list) {
+    pop_a <- pair[1]
+    pop_b <- pair[2]
+    pair_stub <- paste0(pop_a, "_", pop_b)
+
+    pair_df <- prepare_pair_for_crawdad(spot_df, pop_a, pop_b)
+    label_a <- attr(pair_df, "label_a")
+    label_b <- attr(pair_df, "label_b")
+    n_a <- attr(pair_df, "n_a")
+    n_b <- attr(pair_df, "n_b")
+
+    if (n_a < 10 || n_b < 10) {
+      warning("Skipping ", pair_stub, " in ", nm, ": one population has fewer than 10 positive bins.")
+      next
+    }
+
+    cells_sf <- crawdad::toSF(pos = pair_df[, c("x", "y")], cellTypes = pair_df$label_crawdad)
+    set.seed(seed_use)
+
+    shuffle_list <- crawdad:::makeShuffledCells(
+      cells_sf, scales = scales_use, perms = n_perms,
+      ncores = ncores_use, seed = seed_use, verbose = TRUE
+    )
+
+    results <- crawdad::findTrends(
+      cells_sf, neighDist = neigh_dist, shuffleList = shuffle_list,
+      ncores = ncores_use, verbose = TRUE, returnMeans = FALSE
+    )
+
+    res_df <- crawdad::meltResultsList(results, withPerms = TRUE)
+
+    sample_results[[pair_stub]] <- res_df %>%
+      filter(
+        (reference == label_a & neighbor == label_b) |
+        (reference == label_b & neighbor == label_a)
+      ) %>%
+      mutate(sample = nm, pair = pair_stub)
+  }
+
+  if (length(sample_results) > 0) all_pair_results[[nm]] <- bind_rows(sample_results)
+}
+
+if (length(all_pair_results) == 0) stop("CRAWDAD did not produce any result.")
+combined_pair_df <- bind_rows(all_pair_results)
+
+write.csv(combined_pair_df, file.path(output_dir, "E9.5_CRAWDAD_all_pairwise_results.csv"), row.names = FALSE)
+
+# ------------------------------------------------------------
+# 6. CRAWDAD heatmap used in the figure
+# ------------------------------------------------------------
+
+heat_sample_map <- c(
+  "ICR_E9.5_rep1" = "ICR",
+  "CBA-DBA_E9.5_rep1" = "CBA-DBA r1",
+  "CBA-DBA_E9.5_rep2" = "CBA-DBA r2"
+)
+
+heat_sample_order <- c("ICR", "CBA-DBA r1", "CBA-DBA r2")
+comparison_order <- c("Treg-NK", "cDC1-NK", "cDC2-NK", "cDC1-Treg", "cDC2-Treg")
+
+heat_df <- combined_pair_df %>%
+  filter(
+    scale == 50,
+    (reference == "Treg_pos" & neighbor == "NK_pos") |
+    (reference == "cDC1_pos" & neighbor == "NK_pos") |
+    (reference == "cDC2_pos" & neighbor == "NK_pos") |
+    (reference == "cDC1_pos" & neighbor == "Treg_pos") |
+    (reference == "cDC2_pos" & neighbor == "Treg_pos")
+  ) %>%
+  mutate(
+    sample_label = recode(sample, !!!heat_sample_map),
+    comparison = case_when(
+      reference == "Treg_pos" & neighbor == "NK_pos" ~ "Treg-NK",
+      reference == "cDC1_pos" & neighbor == "NK_pos" ~ "cDC1-NK",
+      reference == "cDC2_pos" & neighbor == "NK_pos" ~ "cDC2-NK",
+      reference == "cDC1_pos" & neighbor == "Treg_pos" ~ "cDC1-Treg",
+      reference == "cDC2_pos" & neighbor == "Treg_pos" ~ "cDC2-Treg",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  group_by(sample_label, comparison) %>%
+  summarise(Z = mean(Z, na.rm = TRUE), .groups = "drop") %>%
+  complete(sample_label = heat_sample_order, comparison = comparison_order) %>%
+  mutate(
+    sample_label = factor(sample_label, levels = heat_sample_order),
+    comparison = factor(comparison, levels = comparison_order)
+  )
+
+p_heat <- ggplot(heat_df, aes(sample_label, comparison, fill = Z)) +
+  geom_tile(color = "white", linewidth = 1) +
+  geom_text(aes(label = ifelse(is.na(Z), "", sprintf("%.2f", Z))), color = "white", fontface = "bold", size = 3.7) +
+  scale_fill_gradientn(
+    colours = c("#4E79A7", "#76B7B2", "#F7F4EF", "#FFBE7D", "#E15759"),
+    values = scales::rescale(c(-2, -0.7, 0, 0.7, 2)),
+    limits = c(-2, 2), oob = scales::squish, na.value = "#E5E5E5",
+    name = "Z-score"
+  ) +
+  labs(title = "CRAWDAD\ncolocalizations", x = NULL, y = NULL) +
+  theme_classic(base_size = 10) +
+  theme(
+    plot.title = element_text(face = "bold", size = 12, hjust = 0.5),
+    axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, color = "black", size = 8),
+    axis.text.y = element_text(face = "bold", color = "black", size = 8),
+    axis.line = element_blank(),
+    axis.ticks = element_blank(),
+    legend.title = element_text(size = 8),
+    legend.text = element_text(size = 7)
+  )
+
+print(p_heat)
+
+write.csv(heat_df, file.path(output_dir, "E9.5_CRAWDAD_heatmap_values.csv"), row.names = FALSE)
+ggsave(file.path(output_dir, "E9.5_CRAWDAD_heatmap.pdf"), p_heat, width = 4.0, height = 4.0)
+
+cat("\nDone. Outputs written to: ", output_dir, "\n", sep = "")
