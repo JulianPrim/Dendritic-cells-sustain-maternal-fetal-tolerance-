@@ -1,0 +1,1128 @@
+############################################################
+# E9.5 spatial NK/Treg/cDC signatures and CRAWDAD colocalization
+#
+# Summary:
+# 1) Load MPSTA spatial transcriptomics data.
+# 2) Score NK, T-cell/Treg and cDC signatures using the original
+#    gene sets, percentile thresholds and exclusion filters.
+# 3) Keep E9.5 for the anatomical and immune spatial panels.
+# 4) Run CRAWDAD at scale 50 for NK-Treg, NK-cDC and Treg-cDC.
+# 5) Export only the panels and values used for the E9.5 figure.
+#
+# Signature thresholds are estimated across the same five stages as
+# in the original analysis; only the displayed/tested sample is E9.5.
+############################################################
+
+suppressPackageStartupMessages({
+  library(anndataR)
+  library(crawdad)
+  library(dplyr)
+  library(ggplot2)
+  library(patchwork)
+  library(tibble)
+})
+
+if (!requireNamespace("concaveman", quietly = TRUE)) {
+  install.packages("concaveman")
+}
+
+library(concaveman)
+
+
+# ------------------------------------------------------------
+# 1. Load data and define anatomical compartments
+# ------------------------------------------------------------
+
+ad <- read_h5ad("all_6_stage.MPSTA.h5ad")
+
+obs_df <- as.data.frame(ad$obs)
+
+emb <- as.data.frame(ad$obsm[["spatial"]])
+colnames(emb)[1:2] <- c("dim1", "dim2")
+
+plot_df <- bind_cols(
+  obs_df,
+  emb[, 1:2, drop = FALSE]
+)
+
+plot_df$sample <- as.character(plot_df$sample)
+
+sample_order <- c(
+  "E7_2",
+  "E8_2",
+  "E9_1",
+  "E10_1",
+  "E12_2"
+)
+
+sample_order <- sample_order[
+  sample_order %in% unique(plot_df$sample)
+]
+
+keep_idx <- which(
+  as.character(obs_df$sample) %in% sample_order
+)
+
+plot_df <- plot_df[
+  keep_idx,
+  ,
+  drop = FALSE
+]
+
+plot_df$sample <- factor(
+  plot_df$sample,
+  levels = sample_order
+)
+
+if (!"subregion" %in% colnames(plot_df)) {
+  stop("Column 'subregion' is missing.")
+}
+
+plot_df$subregion <- as.character(plot_df$subregion)
+
+
+# Six anatomical compartments shown in the figure.
+
+plot_df <- plot_df %>%
+  mutate(
+    hub_simple = case_when(
+      grepl(
+        "Allantois|Yolk sac|Reichert|CP",
+        subregion,
+        ignore.case = TRUE
+      ) ~ "Extraembryonic structures",
+
+      grepl(
+        "Myometrium",
+        subregion,
+        ignore.case = TRUE
+      ) ~ "Myometrium",
+
+      grepl(
+        "MD|AMD|VSZ",
+        subregion,
+        ignore.case = TRUE
+      ) ~ "Decidua",
+
+      grepl(
+        "Labyrinth|Chorion|SynT|vessels|LaTP|S-TGC",
+        subregion,
+        ignore.case = TRUE
+      ) ~ "Labyrinth",
+
+      grepl(
+        "JZ|GlyT|SpT|Spa-TGC|C-TGC|P-TGC",
+        subregion,
+        ignore.case = TRUE
+      ) ~ "Junctional zone",
+
+      grepl(
+        "EPC|Ectoplacental|Outer EPC|Inner EPC|Early Interface",
+        subregion,
+        ignore.case = TRUE
+      ) ~ "early trophoblast/interface",
+
+      TRUE ~ NA_character_
+    )
+  )
+
+
+hub_levels <- c(
+  "Extraembryonic structures",
+  "Myometrium",
+  "Decidua",
+  "Labyrinth",
+  "Junctional zone",
+  "early trophoblast/interface"
+)
+
+plot_df$hub_simple <- factor(
+  plot_df$hub_simple,
+  levels = hub_levels
+)
+
+
+# Expression matrix and gene names.
+
+X <- ad$X[
+  keep_idx,
+]
+
+gene_names <- NULL
+
+if (!is.null(ad$var_names)) {
+  gene_names <- as.character(ad$var_names)
+}
+
+if (
+  is.null(gene_names) ||
+  length(gene_names) == 0
+) {
+  if (nrow(ad$var) > 0) {
+    gene_names <- rownames(
+      as.data.frame(ad$var)
+    )
+  }
+}
+
+if (
+  is.null(gene_names) ||
+  length(gene_names) == 0
+) {
+  stop("Gene names could not be recovered.")
+}
+
+stopifnot(
+  nrow(plot_df) == nrow(X)
+)
+
+
+# ------------------------------------------------------------
+# 2. Immune signatures and original classification thresholds
+# ------------------------------------------------------------
+
+nk_genes <- c(
+  "Ncr1", "Nkg7", "Prf1", "Gzma", "Gzmb",
+  "Gzmk", "Klrk1", "Klrb1c", "Eomes", "Tyrobp"
+)
+
+tcell_genes <- c(
+  "Cd3d", "Cd3e", "Cd3g", "Trac",
+  "Cd247", "Lck", "Lat", "Itk"
+)
+
+treg_genes <- c(
+  "Foxp3", "Il2ra", "Ctla4", "Tnfrsf18",
+  "Ikzf2", "Tigit", "Icos", "Izumo1r",
+  "Lrrc32", "Entpd1", "Maf"
+)
+
+cdc_genes <- c(
+  "Flt3", "Zbtb46", "Itgax", "Ccr7",
+  "Xcr1", "Clec9a", "Cadm1", "Batf3",
+  "Irf8", "Wdfy4", "Sirpa", "Clec10a",
+  "Cd209a", "Mgl2", "Irf4", "Klf4"
+)
+
+nk_stromal_exclude_genes <- c(
+  "Hand2", "Des", "Wnt4", "Pgr", "Runx1",
+  "S100a8", "Angpt2", "Jcad", "Smoc2"
+)
+
+myeloid_exclude_genes <- c(
+  "Adgre1", "Csf1r", "Fcgr1", "Lyz2",
+  "Mrc1", "Apoe", "C1qa", "C1qb",
+  "C1qc", "S100a8", "S100a9", "Ly6c2", "Plac8"
+)
+
+
+compute_signature_score <- function(
+  genes,
+  X,
+  gene_names
+) {
+
+  genes_found <- intersect(
+    genes,
+    gene_names
+  )
+
+  if (length(genes_found) == 0) {
+    stop("None of the signature genes were found.")
+  }
+
+  expr <- sapply(
+    genes_found,
+    function(g) {
+      as.numeric(
+        X[, which(gene_names == g)[1]]
+      )
+    }
+  )
+
+  if (is.vector(expr)) {
+    expr <- matrix(
+      expr,
+      ncol = 1
+    )
+  }
+
+  z <- apply(
+    log1p(expr),
+    2,
+    function(x) {
+
+      s <- sd(
+        x,
+        na.rm = TRUE
+      )
+
+      if (
+        is.na(s) ||
+        s == 0
+      ) {
+        rep(
+          0,
+          length(x)
+        )
+      } else {
+        (
+          x - mean(
+            x,
+            na.rm = TRUE
+          )
+        ) / s
+      }
+    }
+  )
+
+  score <- rowMeans(
+    as.matrix(z),
+    na.rm = TRUE
+  )
+
+  score[
+    is.na(score) |
+    score < 0
+  ] <- 0
+
+  score
+}
+
+
+make_positive_call <- function(
+  score,
+  q
+) {
+
+  x <- score[
+    score > 0
+  ]
+
+  if (length(x) == 0) {
+    return(
+      rep(
+        FALSE,
+        length(score)
+      )
+    )
+  }
+
+  score >
+    as.numeric(
+      quantile(
+        x,
+        q,
+        na.rm = TRUE
+      )
+    )
+}
+
+
+plot_df$NK_score <- compute_signature_score(
+  nk_genes,
+  X,
+  gene_names
+)
+
+plot_df$Tcell_score <- compute_signature_score(
+  tcell_genes,
+  X,
+  gene_names
+)
+
+plot_df$Treg_score <- compute_signature_score(
+  treg_genes,
+  X,
+  gene_names
+)
+
+plot_df$cDC_score <- compute_signature_score(
+  cdc_genes,
+  X,
+  gene_names
+)
+
+plot_df$NK_stromal_exclude_score <- compute_signature_score(
+  nk_stromal_exclude_genes,
+  X,
+  gene_names
+)
+
+plot_df$myeloid_exclude_score <- compute_signature_score(
+  myeloid_exclude_genes,
+  X,
+  gene_names
+)
+
+
+# Original percentile thresholds.
+
+nk_call <- make_positive_call(
+  plot_df$NK_score,
+  0.85
+)
+
+tcell_call <- make_positive_call(
+  plot_df$Tcell_score,
+  0.60
+)
+
+treg_call <- make_positive_call(
+  plot_df$Treg_score,
+  0.60
+)
+
+cdc_call <- make_positive_call(
+  plot_df$cDC_score,
+  0.965
+)
+
+nk_exclude <- make_positive_call(
+  plot_df$NK_stromal_exclude_score,
+  0.90
+)
+
+myeloid_exclude <- make_positive_call(
+  plot_df$myeloid_exclude_score,
+  0.95
+)
+
+
+# Final immune-bin definitions.
+
+plot_df$NK_pos <-
+  nk_call &
+  !nk_exclude
+
+plot_df$Treg_pos <-
+  tcell_call &
+  treg_call
+
+plot_df$cDC_pos <-
+  cdc_call &
+  !myeloid_exclude
+
+
+# Only E9.5 is displayed and tested in this figure.
+
+e95_df <- plot_df %>%
+  filter(
+    as.character(sample) == "E9_1"
+  ) %>%
+  mutate(
+    spot_id = paste0(
+      "E9_1_spot_",
+      row_number()
+    )
+  )
+
+if (nrow(e95_df) == 0) {
+  stop("Sample E9_1 (E9.5) was not found.")
+}
+
+
+# ------------------------------------------------------------
+# 3. E9.5 anatomical and immune spatial panels
+# ------------------------------------------------------------
+
+make_hub_outlines <- function(
+  df,
+  min_spots = 25,
+  concavity = 2
+) {
+
+  df %>%
+    filter(
+      !is.na(hub_simple)
+    ) %>%
+    group_by(
+      hub_simple
+    ) %>%
+    group_modify(
+      function(.x, .y) {
+
+        pts <- .x %>%
+          select(
+            dim1,
+            dim2
+          ) %>%
+          distinct()
+
+        if (
+          nrow(pts) <
+          min_spots
+        ) {
+          return(
+            tibble()
+          )
+        }
+
+        hull <- as.data.frame(
+          concaveman::concaveman(
+            as.matrix(pts),
+            concavity = concavity,
+            length_threshold = 0
+          )
+        )
+
+        colnames(hull) <- c(
+          "dim1",
+          "dim2"
+        )
+
+        bind_rows(
+          hull,
+          hull[1, , drop = FALSE]
+        ) %>%
+          mutate(
+            point_order = row_number()
+          )
+      }
+    ) %>%
+    ungroup()
+}
+
+
+hub_outline_e95 <- make_hub_outlines(
+  e95_df
+)
+
+
+hub_palette <- c(
+  "Extraembryonic structures" = "#9FB47D",
+  "Myometrium" = "#8EA5D2",
+  "Decidua" = "#91AEC3",
+  "Labyrinth" = "#D9C39B",
+  "Junctional zone" = "#C96F61",
+  "early trophoblast/interface" = "#A77CB5"
+)
+
+
+p_anatomy <- ggplot(
+  e95_df,
+  aes(
+    dim1,
+    dim2,
+    color = hub_simple
+  )
+) +
+  geom_point(
+    size = 0.12
+  ) +
+  scale_color_manual(
+    values = hub_palette,
+    drop = FALSE,
+    na.value = "grey92"
+  ) +
+  scale_y_reverse() +
+  coord_fixed() +
+  labs(
+    title = "E9.5",
+    color = NULL
+  ) +
+  guides(
+    color = guide_legend(
+      override.aes = list(
+        size = 3
+      )
+    )
+  ) +
+  theme_void(
+    base_size = 9
+  ) +
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      face = "plain",
+      size = 11
+    ),
+    legend.position = "left",
+    legend.text = element_text(
+      size = 8
+    ),
+    legend.key.height = grid::unit(
+      0.45,
+      "lines"
+    ),
+    plot.margin = margin(
+      0,
+      0,
+      0,
+      0
+    )
+  )
+
+
+make_spatial_plot <- function(
+  df,
+  pos_col,
+  title,
+  color,
+  outline_df
+) {
+
+  ggplot() +
+    geom_point(
+      data = df %>%
+        filter(
+          !.data[[pos_col]]
+        ),
+      aes(
+        dim1,
+        dim2
+      ),
+      color = "grey96",
+      size = 0.10
+    ) +
+    geom_path(
+      data = outline_df,
+      aes(
+        dim1,
+        dim2,
+        group = hub_simple
+      ),
+      color = "grey45",
+      linewidth = 0.12,
+      alpha = 0.85,
+      lineend = "round",
+      linejoin = "round"
+    ) +
+    geom_point(
+      data = df %>%
+        filter(
+          .data[[pos_col]]
+        ),
+      aes(
+        dim1,
+        dim2
+      ),
+      color = color,
+      size = 0.07,
+      alpha = 0.95
+    ) +
+    scale_y_reverse() +
+    coord_fixed() +
+    labs(
+      title = title
+    ) +
+    theme_void(
+      base_size = 10
+    ) +
+    theme(
+      plot.title = element_text(
+        hjust = 0.5,
+        face = "plain",
+        size = 11,
+        margin = margin(
+          b = 1
+        )
+      ),
+      plot.margin = margin(
+        0,
+        0,
+        0,
+        0
+      )
+    )
+}
+
+
+p_NK <- make_spatial_plot(
+  e95_df,
+  "NK_pos",
+  "NK",
+  "#D62728",
+  hub_outline_e95
+)
+
+p_Treg <- make_spatial_plot(
+  e95_df,
+  "Treg_pos",
+  "Treg",
+  "#1F77B4",
+  hub_outline_e95
+)
+
+p_cDC <- make_spatial_plot(
+  e95_df,
+  "cDC_pos",
+  "cDC",
+  "#2CA02C",
+  hub_outline_e95
+)
+
+p_spatial <-
+  p_NK |
+  p_Treg |
+  p_cDC
+
+print(
+  p_anatomy
+)
+
+print(
+  p_spatial
+)
+
+
+# ------------------------------------------------------------
+# 4. CRAWDAD colocalization at E9.5
+# ------------------------------------------------------------
+
+neigh_dist <- 50
+
+scales_use <- c(
+  50
+)
+
+# Preserved from the original analysis.
+n_perms <- 3
+
+ncores_use <- 4
+seed_use <- 1
+
+pair_list <- list(
+  c(
+    "NK",
+    "Treg"
+  ),
+  c(
+    "NK",
+    "cDC"
+  ),
+  c(
+    "Treg",
+    "cDC"
+  )
+)
+
+
+prepare_pair_for_crawdad <- function(
+  df,
+  pop_a,
+  pop_b
+) {
+
+  col_a <- paste0(
+    pop_a,
+    "_pos"
+  )
+
+  col_b <- paste0(
+    pop_b,
+    "_pos"
+  )
+
+  x <- df %>%
+    transmute(
+      spot_id,
+      x = dim1,
+      y = dim2,
+      A = .data[[col_a]],
+      B = .data[[col_b]]
+    )
+
+  label_a <- paste0(
+    pop_a,
+    "_pos"
+  )
+
+  label_b <- paste0(
+    pop_b,
+    "_pos"
+  )
+
+  base <- x %>%
+    filter(
+      (A & !B) |
+      (!A & B) |
+      (!A & !B)
+    ) %>%
+    transmute(
+      spot_id,
+      x,
+      y,
+      label_crawdad = case_when(
+        A & !B ~ label_a,
+        !A & B ~ label_b,
+        TRUE ~ "Other"
+      )
+    )
+
+  double_a <- x %>%
+    filter(
+      A & B
+    ) %>%
+    transmute(
+      spot_id = paste0(
+        spot_id,
+        "__double_as_",
+        pop_a
+      ),
+      x,
+      y,
+      label_crawdad = label_a
+    )
+
+  double_b <- x %>%
+    filter(
+      A & B
+    ) %>%
+    transmute(
+      spot_id = paste0(
+        spot_id,
+        "__double_as_",
+        pop_b
+      ),
+      x,
+      y,
+      label_crawdad = label_b
+    )
+
+  out <- bind_rows(
+    base,
+    double_a,
+    double_b
+  )
+
+  attr(
+    out,
+    "label_a"
+  ) <- label_a
+
+  attr(
+    out,
+    "label_b"
+  ) <- label_b
+
+  out
+}
+
+
+pair_results <- list()
+
+
+for (pair in pair_list) {
+
+  pop_a <- pair[1]
+  pop_b <- pair[2]
+
+  pair_df <- prepare_pair_for_crawdad(
+    e95_df,
+    pop_a,
+    pop_b
+  )
+
+  label_a <- attr(
+    pair_df,
+    "label_a"
+  )
+
+  label_b <- attr(
+    pair_df,
+    "label_b"
+  )
+
+  n_a <- sum(
+    pair_df$label_crawdad ==
+      label_a
+  )
+
+  n_b <- sum(
+    pair_df$label_crawdad ==
+      label_b
+  )
+
+  if (
+    n_a < 10 ||
+    n_b < 10
+  ) {
+
+    warning(
+      "Skipping ",
+      pop_a,
+      "-",
+      pop_b,
+      ": fewer than 10 positive bins in one population."
+    )
+
+    next
+  }
+
+
+  cells_sf <- crawdad::toSF(
+    pos = pair_df[
+      ,
+      c(
+        "x",
+        "y"
+      )
+    ],
+    cellTypes = pair_df$label_crawdad
+  )
+
+
+  set.seed(
+    seed_use
+  )
+
+
+  shuffle_list <- crawdad:::makeShuffledCells(
+    cells_sf,
+    scales = scales_use,
+    perms = n_perms,
+    ncores = ncores_use,
+    seed = seed_use,
+    verbose = TRUE
+  )
+
+
+  results <- crawdad::findTrends(
+    cells_sf,
+    neighDist = neigh_dist,
+    shuffleList = shuffle_list,
+    ncores = ncores_use,
+    verbose = TRUE,
+    returnMeans = FALSE
+  )
+
+
+  pair_results[
+    [
+      paste(
+        pop_a,
+        pop_b,
+        sep = "_"
+      )
+    ]
+  ] <- crawdad::meltResultsList(
+    results,
+    withPerms = TRUE
+  ) %>%
+    filter(
+      (
+        reference == label_a &
+        neighbor == label_b
+      ) |
+      (
+        reference == label_b &
+        neighbor == label_a
+      )
+    ) %>%
+    mutate(
+      pair = paste(
+        pop_a,
+        pop_b,
+        sep = "-"
+      )
+    )
+}
+
+
+if (length(pair_results) == 0) {
+  stop(
+    "CRAWDAD did not return any E9.5 pairwise result."
+  )
+}
+
+
+crawdad_e95 <- bind_rows(
+  pair_results
+)
+
+
+# Same directions retained in the original summary,
+# relabeled as simple population pairs.
+
+comparison_map <- c(
+  "Treg_pos → NK_pos" = "NK-Treg",
+  "cDC_pos → NK_pos" = "NK-cDC",
+  "cDC_pos → Treg_pos" = "Treg-cDC"
+)
+
+
+crawdad_bar_df <- crawdad_e95 %>%
+  filter(
+    scale == scales_use[1]
+  ) %>%
+  mutate(
+    comparison_raw = paste(
+      reference,
+      "→",
+      neighbor
+    ),
+    comparison = recode(
+      comparison_raw,
+      !!!comparison_map
+    )
+  ) %>%
+  filter(
+    comparison_raw %in%
+      names(comparison_map),
+    is.finite(Z)
+  ) %>%
+  group_by(
+    comparison
+  ) %>%
+  summarise(
+    mean_Z = mean(
+      Z,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    comparison = factor(
+      comparison,
+      levels = c(
+        "NK-Treg",
+        "NK-cDC",
+        "Treg-cDC"
+      )
+    )
+  )
+
+
+bar_palette <- c(
+  "NK-Treg" = "#D9ADAE",
+  "NK-cDC" = "#D9C0AE",
+  "Treg-cDC" = "#ACCCBF"
+)
+
+
+p_coloc <- ggplot(
+  crawdad_bar_df,
+  aes(
+    comparison,
+    mean_Z,
+    fill = comparison
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    linewidth = 0.4,
+    color = "grey35"
+  ) +
+  geom_col(
+    width = 0.65,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  scale_fill_manual(
+    values = bar_palette,
+    guide = "none"
+  ) +
+  scale_y_continuous(
+    expand = expansion(
+      mult = c(
+        0,
+        0.08
+      )
+    )
+  ) +
+  labs(
+    title = "Colocalization",
+    x = NULL,
+    y = "CRAWDAD Z-score"
+  ) +
+  theme_classic(
+    base_size = 10
+  ) +
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      face = "plain",
+      size = 12
+    ),
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1,
+      color = "black"
+    ),
+    axis.text.y = element_text(
+      color = "black"
+    ),
+    axis.title.y = element_text(
+      face = "plain"
+    ),
+    plot.margin = margin(
+      3,
+      6,
+      3,
+      3
+    )
+  )
+
+
+print(
+  p_coloc
+)
+
+
+# ------------------------------------------------------------
+# 5. Minimal outputs for the final figure
+# ------------------------------------------------------------
+
+figure_outdir <-
+  "E9.5_spatial_colocalization_figure"
+
+if (!dir.exists(figure_outdir)) {
+  dir.create(
+    figure_outdir,
+    recursive = TRUE
+  )
+}
+
+
+write.csv(
+  crawdad_e95,
+  file.path(
+    figure_outdir,
+    "E9.5_CRAWDAD_pairwise_results.csv"
+  ),
+  row.names = FALSE
+)
+
+
+write.csv(
+  crawdad_bar_df,
+  file.path(
+    figure_outdir,
+    "E9.5_CRAWDAD_barplot_values.csv"
+  ),
+  row.names = FALSE
+)
+
+
+ggsave(
+  file.path(
+    figure_outdir,
+    "E9.5_anatomy.pdf"
+  ),
+  p_anatomy,
+  width = 4.0,
+  height = 3.0
+)
+
+
+ggsave(
+  file.path(
+    figure_outdir,
+    "E9.5_NK_Treg_cDC_maps.pdf"
+  ),
+  p_spatial,
+  width = 6.0,
+  height = 2.4
+)
+
+
+ggsave(
+  file.path(
+    figure_outdir,
+    "E9.5_CRAWDAD_colocalization.pdf"
+  ),
+  p_coloc,
+  width = 2.8,
+  height = 3.0
+)
