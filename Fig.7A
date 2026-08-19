@@ -1,0 +1,1250 @@
+############################################################
+############################################################
+#
+# GREENBAUM MIBI
+# FINAL DC / NK / TREG SPATIAL ANALYSIS
+#
+# INPUT
+#   Supplementary_table_3_single_cells_updated.csv
+#   Segmentation/
+#
+# OUTPUT
+#   1. Three representative segmentation maps
+#      + external 58.5 µm scale bar
+#
+#   2. Pair-count permutation tests at 58.5 µm
+#      DC-NK
+#      NK-Treg
+#      DC-Treg
+#
+#   3. Patient-level paired validation
+#
+# Spatial null model
+#   - analysis restricted to decidua
+#   - reference cells remain fixed
+#   - exact target-cell number preserved within each FOV
+#   - target cells randomized among occupied non-reference
+#     positions within the same FOV
+#
+# Biological validation unit = patient
+#
+############################################################
+############################################################
+
+
+############################################################
+# 0. PACKAGES
+############################################################
+
+library(data.table)
+library(ggplot2)
+library(tiff)
+
+for (pkg in c("dbscan", "patchwork")) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg)
+  }
+}
+
+library(dbscan)
+library(patchwork)
+
+
+############################################################
+# 1. SETTINGS
+############################################################
+
+cell_file <- "Supplementary_table_3_single_cells_updated.csv"
+seg_dir <- "Segmentation"
+
+selected_fovs <- c(
+  "8_31735_12_7",
+  "10_31745_1_5",
+  "8_31735_12_8"
+)
+
+# Greenbaum spatial calibration
+um_per_pixel <- 0.39
+threshold_px <- 150L
+threshold_um <- threshold_px * um_per_pixel
+
+# Strong interactions do not require 5000 permutations.
+# DC-Treg uses the original 5000-permutation configuration
+# to reproduce the previous borderline result.
+n_perm_main <- 2000L
+n_perm_dc_treg <- 5000L
+
+cols <- c(
+  "Other" = "#ECECEC",
+  "NK"    = "#4C78A8",
+  "DC"    = "#D55E57",
+  "Treg"  = "#00B894"
+)
+
+border_col <- "#B5B5B5"
+
+
+############################################################
+# 2. LOAD SINGLE-CELL DATA
+############################################################
+
+if (!file.exists(cell_file)) {
+  stop("Cannot find: ", cell_file)
+}
+
+cells <- fread(cell_file)
+
+required_cols <- c(
+  "Point",
+  "lineage",
+  "centroid0",
+  "centroid1",
+  "cell_ID_in_Point",
+  "overlap_decidua_only"
+)
+
+missing_cols <- setdiff(required_cols, names(cells))
+
+if (length(missing_cols) > 0) {
+  stop("Missing columns: ", paste(missing_cols, collapse = ", "))
+}
+
+cells[, Point := as.character(Point)]
+
+point_parts <- tstrsplit(
+  cells$Point,
+  "_",
+  fixed = TRUE
+)
+
+cells[, gestational_week :=
+        suppressWarnings(as.numeric(point_parts[[1]]))]
+
+cells[, patient :=
+        as.character(point_parts[[2]])]
+
+
+############################################################
+# 3. SIMPLIFIED POPULATIONS
+############################################################
+
+cells[, population := "Other"]
+
+cells[
+  lineage %in% c("NK1", "NK2", "NK3", "NK4"),
+  population := "NK"
+]
+
+cells[
+  lineage == "DC",
+  population := "DC"
+]
+
+cells[
+  lineage == "Treg",
+  population := "Treg"
+]
+
+cat("\n============================================================\n")
+cat("DATASET\n")
+cat("============================================================\n\n")
+
+cat("Cells:", nrow(cells), "\n")
+cat("FOVs:", uniqueN(cells$Point), "\n")
+cat("Patients:", uniqueN(cells$patient), "\n")
+cat("Distance threshold:", threshold_px, "px =", threshold_um, "µm\n\n")
+
+
+############################################################
+############################################################
+#
+# PART I
+# TRUE SEGMENTATION MAPS
+#
+############################################################
+############################################################
+
+
+############################################################
+# 4. READ LABEL MASK
+############################################################
+
+read_label_mask <- function(fov) {
+  
+  f <- list.files(
+    seg_dir,
+    pattern = paste0(
+      "^",
+      fov,
+      "_segmentation_labels\\.tiff$"
+    ),
+    recursive = TRUE,
+    full.names = TRUE,
+    ignore.case = TRUE
+  )
+  
+  if (length(f) != 1) {
+    stop(
+      "Expected one segmentation-label TIFF for ",
+      fov,
+      "; found ",
+      length(f)
+    )
+  }
+  
+  x <- suppressWarnings(
+    readTIFF(
+      f[1],
+      native = FALSE
+    )
+  )
+  
+  # These 16-bit label masks are returned normalized to 0-1
+  # by readTIFF on this dataset.
+  if (max(x, na.rm = TRUE) <= 1) {
+    mask <- round(x * 65535)
+  } else {
+    mask <- round(x)
+  }
+  
+  storage.mode(mask) <- "integer"
+  
+  mask
+}
+
+
+############################################################
+# 5. CREATE COLORED SEGMENTATION IMAGE
+############################################################
+
+make_segmentation_image <- function(fov) {
+  
+  mask <- read_label_mask(fov)
+  
+  d <- copy(
+    cells[
+      Point == fov,
+      .(
+        cell_ID_in_Point,
+        population
+      )
+    ]
+  )
+  
+  max_label <- max(mask, na.rm = TRUE)
+  
+  # Index 1 corresponds to segmentation label 0.
+  lookup <- rep("Other", max_label + 1L)
+  lookup[1] <- "Background"
+  
+  keep <- !is.na(d$cell_ID_in_Point) &
+    d$cell_ID_in_Point >= 1 &
+    d$cell_ID_in_Point <= max_label
+  
+  lookup[
+    d$cell_ID_in_Point[keep] + 1L
+  ] <- d$population[keep]
+  
+  group_matrix <- matrix(
+    lookup[mask + 1L],
+    nrow = nrow(mask),
+    ncol = ncol(mask)
+  )
+  
+  color_matrix <- matrix(
+    "#FFFFFF",
+    nrow = nrow(mask),
+    ncol = ncol(mask)
+  )
+  
+  color_matrix[group_matrix == "Other"] <- cols["Other"]
+  color_matrix[group_matrix == "NK"] <- cols["NK"]
+  color_matrix[group_matrix == "DC"] <- cols["DC"]
+  color_matrix[group_matrix == "Treg"] <- cols["Treg"]
+  
+  # Thin boundaries are retained only for background cells.
+  boundary <- matrix(
+    FALSE,
+    nrow = nrow(mask),
+    ncol = ncol(mask)
+  )
+  
+  boundary[-1, ] <- boundary[-1, ] |
+    (
+      mask[-1, ] != mask[-nrow(mask), ] &
+        mask[-1, ] > 0
+    )
+  
+  boundary[, -1] <- boundary[, -1] |
+    (
+      mask[, -1] != mask[, -ncol(mask)] &
+        mask[, -1] > 0
+    )
+  
+  color_matrix[
+    boundary &
+      group_matrix == "Other"
+  ] <- border_col
+  
+  list(
+    fov = fov,
+    image = color_matrix,
+    width = ncol(mask),
+    height = nrow(mask)
+  )
+}
+
+
+############################################################
+# 6. BUILD THE THREE SEGMENTATION MAPS
+############################################################
+
+seg_images <- lapply(
+  selected_fovs,
+  make_segmentation_image
+)
+
+names(seg_images) <- selected_fovs
+
+
+plot_segmentation_fov <- function(z) {
+  
+  ggplot() +
+    
+    annotation_raster(
+      as.raster(z$image),
+      xmin = 0,
+      xmax = z$width,
+      ymin = 0,
+      ymax = z$height,
+      interpolate = FALSE
+    ) +
+    
+    coord_fixed(
+      xlim = c(0, z$width),
+      ylim = c(0, z$height),
+      expand = FALSE
+    ) +
+    
+    labs(
+      title = z$fov
+    ) +
+    
+    theme_void(
+      base_size = 7
+    ) +
+    
+    theme(
+      plot.title = element_text(
+        size = 7.5,
+        hjust = 0.5,
+        face = "plain",
+        margin = margin(b = 2)
+      ),
+      plot.margin = margin(1, 1, 1, 1)
+    )
+}
+
+
+p_fov1 <- plot_segmentation_fov(
+  seg_images[[selected_fovs[1]]]
+)
+
+p_fov2 <- plot_segmentation_fov(
+  seg_images[[selected_fovs[2]]]
+)
+
+p_fov3 <- plot_segmentation_fov(
+  seg_images[[selected_fovs[3]]]
+)
+
+
+############################################################
+# 7. EXTERNAL LEGEND
+############################################################
+
+legend_df <- data.table(
+  x = c(0.30, 1.45, 2.65),
+  y = 0.5,
+  group = factor(
+    c("NK", "DC", "Treg"),
+    levels = c("NK", "DC", "Treg")
+  )
+)
+
+
+p_legend <- ggplot(
+  legend_df,
+  aes(
+    x = x,
+    y = y
+  )
+) +
+  
+  geom_point(
+    aes(
+      fill = group
+    ),
+    shape = 22,
+    size = 3,
+    stroke = 0
+  ) +
+  
+  geom_text(
+    aes(
+      label = group
+    ),
+    nudge_x = 0.15,
+    hjust = 0,
+    size = 2.8
+  ) +
+  
+  scale_fill_manual(
+    values = cols
+  ) +
+  
+  coord_cartesian(
+    xlim = c(0, 4),
+    ylim = c(0, 1),
+    expand = FALSE
+  ) +
+  
+  theme_void() +
+  
+  theme(
+    legend.position = "none"
+  )
+
+
+############################################################
+# 8. EXTERNAL 58.5 µm SCALE BAR
+#
+# The panel uses the same 2048-pixel x-coordinate system as
+# the segmentation image. The bar is therefore exactly
+# 150 pixels long = 58.5 µm.
+############################################################
+
+reference_width <- seg_images[[1]]$width
+
+scale_start <- 760
+scale_end <- scale_start + threshold_px
+
+
+p_scale <- ggplot() +
+  
+  annotate(
+    "segment",
+    x = scale_start,
+    xend = scale_end,
+    y = 0.62,
+    yend = 0.62,
+    linewidth = 0.75,
+    lineend = "butt"
+  ) +
+  
+  annotate(
+    "text",
+    x = (scale_start + scale_end) / 2,
+    y = 0.24,
+    label = paste0(threshold_um, " µm"),
+    size = 2.7
+  ) +
+  
+  coord_cartesian(
+    xlim = c(0, reference_width),
+    ylim = c(0, 1),
+    expand = FALSE
+  ) +
+  
+  theme_void()
+
+
+############################################################
+# 9. FINAL SEGMENTATION FIGURE
+#
+# Bottom row:
+# D spans two FOV widths = legend
+# E occupies one FOV width = true scale bar
+############################################################
+
+seg_design <- "
+ABC
+DDE
+"
+
+
+p_segmentation <- (
+  p_fov1 +
+    p_fov2 +
+    p_fov3 +
+    p_legend +
+    p_scale
+) +
+  plot_layout(
+    design = seg_design,
+    heights = c(
+      1,
+      0.10
+    )
+  )
+
+
+print(
+  p_segmentation
+)
+
+
+ggsave(
+  "MIBI_three_FOV_segmentation_58.5um.pdf",
+  p_segmentation,
+  width = 9.2,
+  height = 3.45,
+  useDingbats = FALSE
+)
+
+ggsave(
+  "MIBI_three_FOV_segmentation_58.5um.png",
+  p_segmentation,
+  width = 9.2,
+  height = 3.45,
+  dpi = 600,
+  bg = "white"
+)
+
+
+############################################################
+############################################################
+#
+# PART II
+# PAIR-COUNT PERMUTATION TESTS
+#
+############################################################
+############################################################
+
+
+############################################################
+# 10. DECIDUAL DATA
+############################################################
+
+spatial_cells <- copy(
+  cells[
+    overlap_decidua_only == 1 &
+      !is.na(centroid0) &
+      !is.na(centroid1)
+  ]
+)
+
+cat("\n============================================================\n")
+cat("SPATIAL ANALYSIS COVERAGE\n")
+cat("============================================================\n\n")
+
+cat("Decidual cells:", nrow(spatial_cells), "\n")
+cat("Decidual FOVs:", uniqueN(spatial_cells$Point), "\n")
+cat("Decidual patients:", uniqueN(spatial_cells$patient), "\n\n")
+
+
+############################################################
+# 11. PRECOMPUTE LOCAL NEIGHBOR COUNTS
+#
+# Distances are calculated once.
+# Permutations only resample already-scored cell positions.
+############################################################
+
+build_fov_cache <- function(x) {
+  
+  coords <- as.matrix(
+    x[
+      ,
+      .(
+        centroid0,
+        centroid1
+      )
+    ]
+  )
+  
+  nn <- dbscan::frNN(
+    coords,
+    eps = threshold_px,
+    sort = FALSE
+  )
+  
+  is_NK <- x$population == "NK"
+  is_DC <- x$population == "DC"
+  
+  n_NK_near <- vapply(
+    nn$id,
+    function(ids) {
+      sum(is_NK[ids])
+    },
+    numeric(1)
+  )
+  
+  n_DC_near <- vapply(
+    nn$id,
+    function(ids) {
+      sum(is_DC[ids])
+    },
+    numeric(1)
+  )
+  
+  list(
+    Point = x$Point[1],
+    patient = x$patient[1],
+    gestational_week = x$gestational_week[1],
+    population = x$population,
+    n_NK_near = n_NK_near,
+    n_DC_near = n_DC_near
+  )
+}
+
+
+fov_names <- unique(
+  spatial_cells$Point
+)
+
+fov_cache <- vector(
+  "list",
+  length(fov_names)
+)
+
+names(fov_cache) <- fov_names
+
+
+
+for (i in seq_along(fov_names)) {
+  
+  current_fov <- fov_names[i]
+  
+  fov_cache[[i]] <- build_fov_cache(
+    spatial_cells[
+      Point == current_fov
+    ]
+  )
+  
+  if (i %% 25 == 0) {
+    cat(
+      "Spatial cache:",
+      i,
+      "/",
+      length(fov_names),
+      "FOVs\n"
+    )
+  }
+}
+
+cat("\nSpatial cache complete.\n")
+
+
+############################################################
+# 12. GENERIC PAIR PERMUTATION FUNCTION
+#
+# Important:
+# permutations are performed in permutation-major order:
+#
+#   permutation 1 -> all FOVs
+#   permutation 2 -> all FOVs
+#   ...
+#
+# This reproduces the randomization order used in the
+# previous DC-Treg analysis.
+############################################################
+
+run_pair_test <- function(
+    cache,
+    target_population,
+    reference_population,
+    score_name,
+    interaction,
+    n_perm,
+    seed
+) {
+  
+  set.seed(seed)
+  
+  usable <- cache[
+    vapply(
+      cache,
+      function(z) {
+        any(z$population == target_population) &&
+          any(z$population == reference_population)
+      },
+      logical(1)
+    )
+  ]
+  
+  if (length(usable) == 0) {
+    stop("No usable FOVs for ", interaction)
+  }
+  
+  
+  ##########################################################
+  # Prepare each FOV
+  ##########################################################
+  
+  prepared <- lapply(
+    usable,
+    function(z) {
+      
+      target_idx <- which(
+        z$population == target_population
+      )
+      
+      eligible_idx <- which(
+        z$population != reference_population
+      )
+      
+      list(
+        Point = z$Point,
+        patient = z$patient,
+        gestational_week = z$gestational_week,
+        target_idx = target_idx,
+        eligible_idx = eligible_idx,
+        n_target = length(target_idx),
+        scores = z[[score_name]],
+        observed_pairs = sum(
+          z[[score_name]][target_idx]
+        )
+      )
+    }
+  )
+  
+  
+  ##########################################################
+  # Patient structure
+  ##########################################################
+  
+  patients <- sort(
+    unique(
+      vapply(
+        prepared,
+        function(z) z$patient,
+        character(1)
+      )
+    )
+  )
+  
+  patient_index <- setNames(
+    seq_along(patients),
+    patients
+  )
+  
+  observed_patient <- numeric(
+    length(patients)
+  )
+  
+  target_n_patient <- numeric(
+    length(patients)
+  )
+  
+  
+  for (z in prepared) {
+    
+    j <- patient_index[[z$patient]]
+    
+    observed_patient[j] <-
+      observed_patient[j] +
+      z$observed_pairs
+    
+    target_n_patient[j] <-
+      target_n_patient[j] +
+      z$n_target
+  }
+  
+  
+  ##########################################################
+  # Null distribution
+  ##########################################################
+  
+  null_patient <- matrix(
+    0,
+    nrow = n_perm,
+    ncol = length(patients),
+    dimnames = list(
+      NULL,
+      patients
+    )
+  )
+  
+  
+  for (b in seq_len(n_perm)) {
+    
+    for (z in prepared) {
+      
+      j <- patient_index[[z$patient]]
+      
+      random_positions <- sample(
+        z$eligible_idx,
+        size = z$n_target,
+        replace = FALSE
+      )
+      
+      null_patient[b, j] <-
+        null_patient[b, j] +
+        sum(
+          z$scores[
+            random_positions
+          ]
+        )
+    }
+    
+    if (b %% 1000 == 0) {
+      cat(
+        interaction,
+        ":",
+        b,
+        "/",
+        n_perm,
+        "permutations\n"
+      )
+    }
+  }
+  
+  
+  ##########################################################
+  # Cohort-level pair count
+  ##########################################################
+  
+  observed_total <- sum(
+    observed_patient
+  )
+  
+  null_total <- rowSums(
+    null_patient
+  )
+  
+  expected_total <- mean(
+    null_total
+  )
+  
+  fold_total <- observed_total /
+    expected_total
+  
+  empirical_pair_p <- (
+    1 +
+      sum(
+        null_total >= observed_total
+      )
+  ) / (
+    n_perm + 1
+  )
+  
+  
+  ##########################################################
+  # Patient-level rates
+  ##########################################################
+  
+  observed_rate <- observed_patient /
+    target_n_patient
+  
+  expected_patient <- colMeans(
+    null_patient
+  )
+  
+  expected_rate <- expected_patient /
+    target_n_patient
+  
+  effect_rate <- observed_rate -
+    expected_rate
+  
+  fold_patient <- ifelse(
+    expected_rate > 0,
+    observed_rate / expected_rate,
+    NA_real_
+  )
+  
+  
+  ##########################################################
+  # Patient-level Wilcoxon validation
+  ##########################################################
+  
+  valid <- is.finite(
+    effect_rate
+  )
+  
+  patient_wilcoxon_p <- if (
+    sum(valid) >= 3
+  ) {
+    
+    wilcox.test(
+      effect_rate[valid],
+      mu = 0,
+      alternative = "greater",
+      exact = FALSE
+    )$p.value
+    
+  } else {
+    
+    NA_real_
+  }
+  
+  
+  ##########################################################
+  # Patient-balanced permutation validation
+  #
+  # Each biological individual contributes equally.
+  ##########################################################
+  
+  null_rate <- sweep(
+    null_patient,
+    2,
+    target_n_patient,
+    "/"
+  )
+  
+  observed_patient_mean <- mean(
+    observed_rate[valid],
+    na.rm = TRUE
+  )
+  
+  null_patient_mean <- rowMeans(
+    null_rate[
+      ,
+      valid,
+      drop = FALSE
+    ],
+    na.rm = TRUE
+  )
+  
+  patient_perm_p <- (
+    1 +
+      sum(
+        null_patient_mean >= observed_patient_mean
+      )
+  ) / (
+    n_perm + 1
+  )
+  
+  
+  ##########################################################
+  # Tables
+  ##########################################################
+  
+  patient_table <- data.table(
+    interaction = interaction,
+    patient = patients,
+    target_cells = target_n_patient,
+    observed_pairs = observed_patient,
+    expected_pairs = expected_patient,
+    observed_rate = observed_rate,
+    expected_rate = expected_rate,
+    effect_rate = effect_rate,
+    fold_enrichment = fold_patient
+  )
+  
+  
+  summary_table <- data.table(
+    interaction = interaction,
+    n_FOV = length(prepared),
+    n_patients = sum(valid),
+    n_target_cells = sum(target_n_patient),
+    observed_pairs = observed_total,
+    expected_random_pairs = expected_total,
+    fold_enrichment = fold_total,
+    empirical_pair_p = empirical_pair_p,
+    positive_patients = sum(effect_rate[valid] > 0),
+    median_patient_effect = median(
+      effect_rate[valid],
+      na.rm = TRUE
+    ),
+    patient_wilcoxon_p = patient_wilcoxon_p,
+    patient_permutation_p = patient_perm_p
+  )
+  
+  
+  list(
+    interaction = interaction,
+    observed = observed_total,
+    expected = expected_total,
+    fold = fold_total,
+    p = empirical_pair_p,
+    null = null_total,
+    patient = patient_table,
+    summary = summary_table
+  )
+}
+
+
+############################################################
+# 13. RUN DC-NK
+#
+# NK fixed, DC randomized
+############################################################
+
+res_DC_NK <- run_pair_test(
+  cache = fov_cache,
+  target_population = "DC",
+  reference_population = "NK",
+  score_name = "n_NK_near",
+  interaction = "DC-NK",
+  n_perm = n_perm_main,
+  seed = 101
+)
+
+
+############################################################
+# 14. RUN NK-TREG
+#
+# NK fixed, Treg randomized
+############################################################
+
+res_NK_Treg <- run_pair_test(
+  cache = fov_cache,
+  target_population = "Treg",
+  reference_population = "NK",
+  score_name = "n_NK_near",
+  interaction = "NK-Treg",
+  n_perm = n_perm_main,
+  seed = 102
+)
+
+
+############################################################
+# 15. RUN DC-TREG
+#
+# DC fixed, Treg randomized
+#
+# Original settings:
+#   5000 permutations
+#   seed = 123
+#
+# This is the configuration that previously produced
+# empirical P ~ 0.096.
+############################################################
+
+res_DC_Treg <- run_pair_test(
+  cache = fov_cache,
+  target_population = "Treg",
+  reference_population = "DC",
+  score_name = "n_DC_near",
+  interaction = "DC-Treg",
+  n_perm = n_perm_dc_treg,
+  seed = 123
+)
+
+
+############################################################
+# 16. SUMMARY TABLE
+############################################################
+
+pair_summary <- rbindlist(
+  list(
+    res_DC_NK$summary,
+    res_NK_Treg$summary,
+    res_DC_Treg$summary
+  )
+)
+
+pair_summary[
+  ,
+  pair_FDR :=
+    p.adjust(
+      empirical_pair_p,
+      method = "BH"
+    )
+]
+
+pair_summary[
+  ,
+  patient_FDR :=
+    p.adjust(
+      patient_wilcoxon_p,
+      method = "BH"
+    )
+]
+
+cat("\n============================================================\n")
+cat("PAIR ENRICHMENT AT 58.5 µm\n")
+cat("============================================================\n\n")
+
+print(
+  pair_summary
+)
+
+
+############################################################
+# 17. P-VALUE FORMATTER
+############################################################
+
+format_p <- function(p) {
+  
+  if (!is.finite(p)) {
+    return("NA")
+  }
+  
+  if (p < 0.001) {
+    return("< 0.001")
+  }
+  
+  paste0(
+    "= ",
+    formatC(
+      p,
+      format = "f",
+      digits = 3
+    )
+  )
+}
+
+
+############################################################
+# 18. MINIMAL PERMUTATION PLOT
+############################################################
+
+plot_perm <- function(
+    res,
+    pair_label,
+    show_y = FALSE
+) {
+  
+  plot_data <- data.frame(
+    pairs = as.numeric(
+      res$null
+    )
+  )
+  
+  ggplot(
+    plot_data,
+    aes(
+      x = pairs
+    )
+  ) +
+    
+    geom_histogram(
+      bins = 24,
+      fill = "#D0D0D0",
+      color = "white",
+      linewidth = 0.18
+    ) +
+    
+    geom_vline(
+      xintercept = res$expected,
+      linetype = "dashed",
+      linewidth = 0.45,
+      color = "#666666"
+    ) +
+    
+    geom_vline(
+      xintercept = res$observed,
+      linewidth = 0.65,
+      color = "#C44E52"
+    ) +
+    
+    labs(
+      title = pair_label,
+      
+      subtitle = paste0(
+        "enrichment = ",
+        round(
+          res$fold,
+          2
+        ),
+        "×   ;   P ",
+        format_p(
+          res$p
+        )
+      ),
+      
+      x = paste0(
+        "Pairs within ",
+        threshold_um,
+        " µm"
+      ),
+      
+      y = if (show_y) {
+        "Permutations"
+      } else {
+        NULL
+      }
+    ) +
+    
+    theme_classic(
+      base_size = 7.2
+    ) +
+    
+    theme(
+      plot.title = element_text(
+        size = 8.5,
+        face = "plain",
+        hjust = 0.5,
+        margin = margin(b = 1)
+      ),
+      
+      plot.subtitle = element_text(
+        size = 6.4,
+        hjust = 0.5,
+        margin = margin(b = 3)
+      ),
+      
+      axis.title.x = element_text(
+        size = 7.2,
+        margin = margin(t = 2)
+      ),
+      
+      axis.title.y = element_text(
+        size = 7.2,
+        margin = margin(r = 2)
+      ),
+      
+      axis.text = element_text(
+        size = 6.3
+      ),
+      
+      axis.line = element_line(
+        linewidth = 0.42
+      ),
+      
+      axis.ticks = element_line(
+        linewidth = 0.38
+      ),
+      
+      plot.margin = margin(
+        3,
+        4,
+        3,
+        4
+      )
+    )
+}
+
+
+############################################################
+# 19. THREE PERMUTATION PANELS
+############################################################
+
+p_perm_DC_NK <- plot_perm(
+  res = res_DC_NK,
+  pair_label = "DC-NK",
+  show_y = TRUE
+)
+
+p_perm_NK_Treg <- plot_perm(
+  res = res_NK_Treg,
+  pair_label = "NK-Treg",
+  show_y = FALSE
+)
+
+p_perm_DC_Treg <- plot_perm(
+  res = res_DC_Treg,
+  pair_label = "DC-Treg",
+  show_y = FALSE
+)
+
+
+p_permutations <- (
+  p_perm_DC_NK |
+    p_perm_NK_Treg |
+    p_perm_DC_Treg
+) +
+  plot_layout(
+    widths = c(
+      1,
+      1,
+      1
+    )
+  )
+
+
+print(
+  p_permutations
+)
+
